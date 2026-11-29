@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 
 XML_NS = "http://www.w3.org/XML/1998/namespace"
@@ -17,6 +18,19 @@ class _XmlError(ValueError):
         self.code = code
 
 
+class _Errors:
+    """Collect problem codes; raise immediately when a caller wants strictness."""
+
+    def __init__(self, strict):
+        self.strict = strict
+        self.codes = set()
+
+    def add(self, code, message=""):
+        self.codes.add(code)
+        if self.strict:
+            raise _XmlError(code, message or code)
+
+
 def _split(name):
     if not isinstance(name, str):
         raise _XmlError("bad-name", "a qualified name must be text")
@@ -25,6 +39,8 @@ def _split(name):
         prefix, local = "", parts[0]
     elif len(parts) == 2:
         prefix, local = parts[0], parts[1]
+        if not prefix:
+            raise _XmlError("bad-name", "a colon needs a non-empty prefix")
     else:
         raise _XmlError("bad-name", "a qualified name has too many colons")
     if not _NAME_RE.match(local) or (prefix and not _NAME_RE.match(prefix)):
@@ -32,39 +48,46 @@ def _split(name):
     return prefix, local
 
 
-def _scope(node, inherited):
-    declared = node.get("ns") or {}
+def _scope(node, inherited, errors):
+    """Return a fresh scope for ``node``; declarations never leak to siblings."""
+    declared = node.get("ns")
+    if declared is None:
+        return dict(inherited)
     if not isinstance(declared, Mapping):
-        raise _XmlError("bad-name", "namespace declarations must be a mapping")
-    scope = inherited
+        errors.add("bad-name", "namespace declarations must be a mapping")
+        return dict(inherited)
+    scope = dict(inherited)
     for prefix, uri in declared.items():
-        if not isinstance(prefix, str) or (prefix and not _NAME_RE.match(prefix)):
-            raise _XmlError("bad-name", "a namespace prefix is not an NCName")
-        if not isinstance(uri, str):
-            raise _XmlError("bad-name", "a namespace address must be text")
-        if prefix == "xml":
-            scope[prefix] = uri
-            continue
-        if uri == XML_NS:
-            raise _XmlError("reserved-prefix", "the xml namespace cannot be rebound")
-        if prefix == "" and uri == "":
-            scope.pop("", None)
-            continue
-        if uri == "":
-            raise _XmlError("bad-name", "a prefixed declaration needs a non-empty address")
-        scope[prefix] = uri
+        try:
+            if not isinstance(prefix, str):
+                raise _XmlError("bad-name", "a namespace prefix must be text")
+            if prefix and not _NAME_RE.match(prefix):
+                raise _XmlError("bad-name", "a namespace prefix is not an NCName")
+            if not isinstance(uri, str):
+                raise _XmlError("bad-name", "a namespace address must be text")
+            if prefix == "xmlns":
+                raise _XmlError("reserved-prefix", "the xmlns prefix is reserved")
+            if prefix == "xml":
+                if uri != XML_NS:
+                    raise _XmlError("reserved-prefix", "the xml binding cannot change")
+                continue
+            if uri == XML_NS:
+                raise _XmlError("reserved-prefix", "the xml namespace cannot be rebound")
+            if uri == "":
+                if prefix == "":
+                    scope.pop("", None)
+                else:
+                    raise _XmlError(
+                        "bad-name", "a prefixed declaration needs a non-empty address"
+                    )
+            else:
+                scope[prefix] = uri
+        except _XmlError as exc:
+            errors.add(exc.code, str(exc))
     return scope
 
 
 def _element_uri(prefix, scope):
-    if prefix == "xml":
-        return XML_NS
-    if prefix == "":
-        return None
-    return scope.get(prefix)
-
-
-def _attribute_uri(prefix, scope):
     if prefix == "xml":
         return XML_NS
     if prefix == "":
@@ -74,37 +97,70 @@ def _attribute_uri(prefix, scope):
     return scope[prefix]
 
 
+def _attribute_uri(prefix, scope):
+    # The default namespace never applies to attributes.
+    if prefix == "":
+        return None
+    if prefix == "xml":
+        return XML_NS
+    if prefix not in scope:
+        raise _XmlError("unbound-prefix", "the prefix is not declared")
+    return scope[prefix]
+
+
 def _qualify_name(name, uri):
     return "{" + uri + "}" + name if uri else name
 
 
-def _tag_of(node, scope):
-    prefix, local = _split(node.get("tag"))
-    if prefix == "xmlns":
-        raise _XmlError("reserved-prefix", "an element cannot use the xmlns prefix")
-    return _qualify_name(local, _element_uri(prefix, scope))
+def _reserved(prefix, local):
+    return prefix == "xmlns" or (prefix == "" and local == "xmlns")
 
 
-def _attrs_of(node, scope):
-    raw = node.get("attrs") or {}
+def _tag_of(node, scope, errors):
+    try:
+        prefix, local = _split(node.get("tag"))
+        if _reserved(prefix, local):
+            raise _XmlError("reserved-prefix", "the xmlns name is reserved")
+        return _qualify_name(local, _element_uri(prefix, scope))
+    except _XmlError as exc:
+        errors.add(exc.code, str(exc))
+        return None
+
+
+def _collect_attrs(node, scope, errors):
+    raw = node.get("attrs")
+    if raw is None:
+        return {}
     if not isinstance(raw, Mapping):
-        raise _XmlError("bad-name", "attributes must be a mapping")
+        errors.add("bad-name", "attributes must be a mapping")
+        return {}
     out = {}
     for name, value in raw.items():
-        prefix, local = _split(name)
-        if prefix == "xmlns":
-            raise _XmlError("reserved-prefix", "declare namespaces in the ns field")
-        if not isinstance(value, str):
-            raise _XmlError("bad-value", "attribute values must be text")
-        key = _qualify_name(local, _attribute_uri(prefix, scope))
-        out[key] = value
+        try:
+            prefix, local = _split(name)
+            if _reserved(prefix, local):
+                raise _XmlError("reserved-prefix", "the xmlns name is reserved")
+            if not isinstance(value, str):
+                raise _XmlError("bad-value", "attribute values must be text")
+            key = _qualify_name(local, _attribute_uri(prefix, scope))
+            if key in out:
+                raise _XmlError(
+                    "duplicate-attribute",
+                    "two attributes expand to the same qualified name",
+                )
+            out[key] = value
+        except _XmlError as exc:
+            errors.add(exc.code, str(exc))
     return out
 
 
-def _children(node):
-    children = node.get("children") or ()
+def _children(node, errors):
+    children = node.get("children")
+    if children is None:
+        return []
     if not isinstance(children, (list, tuple)):
-        raise _XmlError("bad-name", "children must be a sequence")
+        errors.add("bad-name", "children must be a sequence")
+        return []
     return list(children)
 
 
@@ -112,22 +168,32 @@ def qualify(node):
     """Return the qualified element name and attribute table of one node."""
     if not isinstance(node, Mapping):
         raise ValueError("node must be a mapping")
-    scope = _scope(node, {"xml": XML_NS})
-    return {"tag": _tag_of(node, scope), "attrs": _attrs_of(node, scope)}
+    errors = _Errors(strict=True)
+    scope = _scope(node, {"xml": XML_NS}, errors)
+    tag = _tag_of(node, scope, errors)
+    return {"tag": tag, "attrs": _collect_attrs(node, scope, errors)}
 
 
 def walk(document):
     """Return qualified (tag, attrs) pairs in document order."""
+    errors = _Errors(strict=True)
+    if not isinstance(document, Mapping):
+        errors.add("bad-name", "a node must be a mapping")
     collected = []
-    _walk(document, {"xml": XML_NS}, collected)
+    stack = [(document, {"xml": XML_NS})]
+    while stack:
+        node, inherited = stack.pop()
+        if not isinstance(node, Mapping):
+            errors.add("bad-name", "a node must be a mapping")
+            continue
+        scope = _scope(node, inherited, errors)
+        tag = _tag_of(node, scope, errors)
+        attrs = _collect_attrs(node, scope, errors)
+        collected.append((tag, attrs))
+        # Reversed so the stack pops children left to right.
+        for child in reversed(_children(node, errors)):
+            stack.append((child, scope))
     return collected
-
-
-def _walk(node, inherited, collected):
-    scope = _scope(node, inherited)
-    collected.append((_tag_of(node, scope), _attrs_of(node, scope)))
-    for child in _children(node):
-        _walk(child, scope, collected)
 
 
 def _settings(policy):
@@ -155,54 +221,48 @@ def _settings(policy):
     }
 
 
+def _has_control(value):
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
 def _url_ok(value, prefixes):
+    if _has_control(value):
+        return False
+    value = value.strip()
     return any(value.startswith(prefix) for prefix in prefixes)
 
 
 def audit(document, policy=None):
-    """Return the sorted problem codes of a parsed element tree."""
+    """Return the sorted problem codes of a parsed element tree.
+
+    Problem codes are de-duplicated and sorted; the audit never raises for
+    problems found in the tree itself.
+    """
     settings = _settings(policy)
-    codes = set()
-    _audit(document, {"xml": XML_NS}, settings, 1, codes)
-    return sorted(codes)
-
-
-def _audit(node, inherited, settings, depth, codes):
-    if depth > settings["max_depth"] + 1:
-        codes.add("too-deep")
-        return
-    if not isinstance(node, Mapping):
-        codes.add("bad-name")
-        return
-    try:
-        scope = _scope(node, inherited)
-    except _XmlError as exc:
-        codes.add(exc.code)
-        scope = inherited
-    try:
-        tag = _tag_of(node, scope)
-    except _XmlError as exc:
-        codes.add(exc.code)
-        tag = None
-    try:
-        attrs = _attrs_of(node, scope)
-    except _XmlError as exc:
-        codes.add(exc.code)
-        attrs = {}
-    if tag is not None and settings["elements"] is not None:
-        if tag.rsplit("}", 1)[-1] not in settings["elements"]:
-            codes.add("unexpected-element")
-    for name, value in attrs.items():
-        if settings["attributes"] is not None:
-            if name not in settings["attributes"]:
-                codes.add("unexpected-attribute")
-        local = name.rsplit("}", 1)[-1]
-        if local == "href" and not _url_ok(value, settings["url_prefixes"]):
-            codes.add("bad-value")
-    try:
-        children = _children(node)
-    except _XmlError as exc:
-        codes.add(exc.code)
-        children = []
-    for child in children:
-        _audit(child, scope, settings, depth + 1, codes)
+    errors = _Errors(strict=False)
+    stack = [(document, {"xml": XML_NS}, 1)]
+    while stack:
+        node, inherited, depth = stack.pop()
+        if not isinstance(node, Mapping):
+            errors.add("bad-name", "a node must be a mapping")
+            continue
+        if depth > settings["max_depth"]:
+            errors.add("too-deep", "the tree nests deeper than the policy allows")
+            continue
+        scope = _scope(node, inherited, errors)
+        tag = _tag_of(node, scope, errors)
+        attrs = _collect_attrs(node, scope, errors)
+        if tag is not None and settings["elements"] is not None:
+            # Compared as a whole qualified name, never by local name alone.
+            if tag not in settings["elements"]:
+                errors.add("unexpected-element", "element is not allowed")
+        for name, value in attrs.items():
+            if settings["attributes"] is not None:
+                if name not in settings["attributes"]:
+                    errors.add("unexpected-attribute", "attribute is not allowed")
+            if name.rsplit("}", 1)[-1] == "href":
+                if not _url_ok(value, settings["url_prefixes"]):
+                    errors.add("bad-value", "href value is not acceptable")
+        for child in reversed(_children(node, errors)):
+            stack.append((child, scope, depth + 1))
+    return sorted(errors.codes)
